@@ -29,7 +29,7 @@ Keeping your Windows startup list clean and under control helps maintain a faste
   - Easily add, edit, or delete Registry and Startup Folder items.
   - Drag & drop any `.exe` or `.lnk` file directly onto the window to add it — works both as a standard user and when running as Administrator.
 - **Personal Tags, Notes & "New" detection**
-  - Tag rows (`OK`, `Required`, `System`, `Mine`, `Keep Disabled`, `Bloat`, `Look Up`, `For Now`, `Fishy`) and attach custom notes (saved locally in `%LocalAppData%`).
+  - Tag rows (`OK`, `Required`, `System`, `Mine`, `Keep Disabled`, `Bloat`, `Look Up`, `For Now`, `Fishy`) and attach custom notes (saved in `%AppData%\StartupManager`).
   - Newly discovered startup items are automatically highlighted as `New` until tagged or next restart.
 - **Filtering, Colors & Optional Columns**
   - Live **Quick filter**, **Show All / Enabled / Disabled**, **Hide Microsoft entries**, and pastel **Color by location**.

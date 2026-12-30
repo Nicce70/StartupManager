@@ -185,6 +185,11 @@ Public Class Form1
     Private Shared Sub DragFinish(hDrop As IntPtr)
     End Sub
 
+    ' Win32-anrop för att byta stora/små bokstäver på en genvägsfil i ett enda steg utan tempfil (så att t.ex. autostart-övervakare inte ser två nya filer)
+    <DllImport("kernel32.dll", CharSet:=CharSet.Unicode, SetLastError:=True)>
+    Private Shared Function MoveFile(lpExistingFileName As String, lpNewFileName As String) As Boolean
+    End Function
+
     'Blue print för "multivariablen" som innehåller allt data som läses in från Autostart objekt:
     Public Class StartupProgram
         Public Property IsEnabled As Boolean        'Om autostart-objektet är Enabled eller Disabled (är det Disabled så ligger de på speciella egna platser)
@@ -850,13 +855,33 @@ Public Class Form1
                 If idx >= 0 Then addEditForm.cmbSaveLocation.SelectedIndex = idx
             End If
 
+            ' Förvälj "-" i Tag-rullgardinen så att användaren kan välja tagg direkt om önskat
+            Dim defaultTagIdx As Integer = addEditForm.cmbTag.Items.IndexOf("-")
+            If defaultTagIdx >= 0 Then addEditForm.cmbTag.SelectedIndex = defaultTagIdx
+
             ' Visa formuläret som en modal dialog och spara endast om användaren klickade på Save (DialogResult.OK)
             If addEditForm.ShowDialog() = DialogResult.OK Then
                 Dim newName As String = addEditForm.txtProgramName.Text.Trim()
                 Dim newLocation As String = addEditForm.txtProgramLocation.Text.Trim()
                 Dim selectedShortcutLocation As String = addEditForm.cmbSaveLocation.SelectedItem.ToString()
+                Dim selectedTag As String = If(addEditForm.cmbTag.SelectedItem IsNot Nothing, addEditForm.cmbTag.SelectedItem.ToString(), "-")
+                Dim enteredNote As String = addEditForm.txtNotes.Text.Trim()
 
-                If SaveStartupItem(newName, newLocation, selectedShortcutLocation, RegistryValueKind.String) Then
+                Dim savedFilePath As String = Nothing
+                If SaveStartupItem(newName, newLocation, selectedShortcutLocation, RegistryValueKind.String, savedFilePath) Then
+                    ' Spara eventuell vald Tag och/eller Note direkt till notes.cfg för den nyskapade posten
+                    Dim hasTag As Boolean = Not String.IsNullOrEmpty(selectedTag) AndAlso Not String.Equals(selectedTag, "-", StringComparison.OrdinalIgnoreCase)
+                    If hasTag OrElse Not String.IsNullOrEmpty(enteredNote) Then
+                        Dim effectiveName As String = If(String.IsNullOrEmpty(savedFilePath), newName, Path.GetFileName(savedFilePath))
+                        Dim baseSource As String = GetEnabledPhysicalLocationForShortcut(selectedShortcutLocation, savedFilePath)
+                        If Not String.IsNullOrEmpty(baseSource) Then
+                            Dim noteKey As String = baseSource & "|" & effectiveName
+                            seenItemsCache.Add(noteKey)
+                            userNotesCache(noteKey) = Tuple.Create(If(hasTag, selectedTag, "-"), enteredNote)
+                            SaveUserNotes()
+                        End If
+                    End If
+
                     RefreshStartupItems()
                     MessageBox.Show($"'{newName}' has been added.", "Action Completed", MessageBoxButtons.OK, MessageBoxIcon.Information)
                 End If
@@ -892,6 +917,17 @@ Public Class Form1
                 editForm.txtProgramName.Text = program.Name
                 editForm.txtProgramLocation.Text = program.Path
 
+                ' Förvälj postens befintliga Tag (visa "-" om posten saknar tagg eller endast har automatisk "New") samt befintlig anteckning
+                Dim currentTagForEdit As String = If(String.IsNullOrEmpty(program.UserStatus) OrElse String.Equals(program.UserStatus, "New", StringComparison.OrdinalIgnoreCase), "-", program.UserStatus)
+                Dim tagIndex As Integer = editForm.cmbTag.Items.IndexOf(currentTagForEdit)
+                If tagIndex >= 0 Then
+                    editForm.cmbTag.SelectedIndex = tagIndex
+                Else
+                    Dim dashIndex As Integer = editForm.cmbTag.Items.IndexOf("-")
+                    If dashIndex >= 0 Then editForm.cmbTag.SelectedIndex = dashIndex
+                End If
+                editForm.txtNotes.Text = If(program.UserNote, "")
+
                 ' Matcha dropdownen mot ShortcutLocationWhenEnabled så att även inaktiverade StartupApproved-poster kan redigeras
                 Dim locationIndex As Integer = editForm.cmbSaveLocation.Items.IndexOf(program.ShortcutLocationWhenEnabled)
                 If locationIndex <> -1 Then
@@ -905,6 +941,8 @@ Public Class Form1
                     Dim newName As String = editForm.txtProgramName.Text.Trim()
                     Dim newLocation As String = editForm.txtProgramLocation.Text.Trim()
                     Dim newShortcutLocation As String = editForm.cmbSaveLocation.SelectedItem.ToString()
+                    Dim newTag As String = If(editForm.cmbTag.SelectedItem IsNot Nothing, editForm.cmbTag.SelectedItem.ToString(), "-")
+                    Dim newNote As String = editForm.txtNotes.Text.Trim()
 
                     ' Om en .lnk-genväg flyttas från en autostartmapp till registret, ta bort .lnk-ändelsen ur namnet om användaren inte ändrade det
                     Dim movingToRegistry As Boolean = newShortcutLocation.IndexOf("Windows Registry", StringComparison.OrdinalIgnoreCase) >= 0
@@ -925,6 +963,24 @@ Public Class Form1
                             shouldDeleteOld = String.IsNullOrEmpty(savedFilePath) OrElse Not String.Equals(program.PhysicalLocation, savedFilePath, StringComparison.OrdinalIgnoreCase)
                         End If
 
+                        ' Hantera namnbyte i Startup Folder där enbart stora/små bokstäver ändrats via Win32 MoveFile i ett enda steg (utan tempfil)
+                        If Not shouldDeleteOld AndAlso
+                           Not program.IsStoredInRegistry AndAlso
+                           Not String.IsNullOrEmpty(savedFilePath) AndAlso
+                           Not String.Equals(program.PhysicalLocation, savedFilePath, StringComparison.Ordinal) AndAlso
+                           File.Exists(program.PhysicalLocation) Then
+                            If Not MoveFile(program.PhysicalLocation, savedFilePath) Then
+                                Dim win32Err As Integer = Marshal.GetLastWin32Error()
+                                If win32Err = 5 Then
+                                    ' ERROR_ACCESS_DENIED (t.ex. All Users\Startup Folder utan administratörsrättigheter)
+                                    PromptRestartAsAdministrator()
+                                Else
+                                    Dim errMsg As String = New System.ComponentModel.Win32Exception(win32Err).Message
+                                    MessageBox.Show("Could not update filename casing: " & errMsg, "Warning", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                                End If
+                            End If
+                        End If
+
                         ' Om posten var Disabled före redigeringen, se till att den förblir Disabled i StartupApproved på det nya namnet/platsen
                         If Not program.IsEnabled Then
                             Dim newApprovedPath As String = GetStartupApprovedPathForLocation(newShortcutLocation)
@@ -934,27 +990,32 @@ Public Class Form1
                             End If
                         End If
 
-                        If shouldDeleteOld Then
-                            ' Flytta med eventuell sparad Tag/Note samt seen-markering till det nya namnet/platsen innan den gamla posten raderas
-                            Dim oldKey As String = GetStartupItemNoteKey(program)
-                            Dim newEffectiveName As String = If(String.IsNullOrEmpty(savedFilePath), newName, Path.GetFileName(savedFilePath))
-                            Dim newBaseSource As String = GetEnabledPhysicalLocationForShortcut(newShortcutLocation, savedFilePath)
-                            If Not String.IsNullOrEmpty(newBaseSource) Then
-                                Dim newKey As String = newBaseSource & "|" & newEffectiveName
-                                If seenItemsCache.Contains(oldKey) Then seenItemsCache.Add(newKey)
+                        Dim oldKey As String = GetStartupItemNoteKey(program)
+                        Dim newEffectiveName As String = If(String.IsNullOrEmpty(savedFilePath), newName, Path.GetFileName(savedFilePath))
+                        Dim newBaseSource As String = GetEnabledPhysicalLocationForShortcut(newShortcutLocation, savedFilePath)
+                        Dim newKey As String = If(Not String.IsNullOrEmpty(newBaseSource), newBaseSource & "|" & newEffectiveName, oldKey)
 
-                                Dim savedTuple As Tuple(Of String, String) = Nothing
-                                If userNotesCache.TryGetValue(oldKey, savedTuple) Then
-                                    userNotesCache.Remove(oldKey)
-                                    userNotesCache(newKey) = savedTuple
-                                    SaveUserNotes()
-                                End If
+                        If shouldDeleteOld Then
+                            ' Flytta med seen-markering och rensa den gamla nyckeln ur cachen innan den gamla posten raderas
+                            If seenItemsCache.Contains(oldKey) Then seenItemsCache.Add(newKey)
+                            If Not String.Equals(oldKey, newKey, StringComparison.OrdinalIgnoreCase) Then
+                                userNotesCache.Remove(oldKey)
                             End If
 
                             If Not DeleteStartupItem(program) Then
                                 MessageBox.Show("The new entry was saved, but the old entry could not be removed automatically.", "Warning", MessageBoxButtons.OK, MessageBoxIcon.Warning)
                             End If
                         End If
+
+                        ' Spara den valda Taggen och anteckningen från Edit-dialogen till notes.cfg
+                        Dim isUntagged As Boolean = String.IsNullOrEmpty(newTag) OrElse String.Equals(newTag, "-", StringComparison.OrdinalIgnoreCase)
+                        If isUntagged AndAlso String.IsNullOrEmpty(newNote) Then
+                            userNotesCache.Remove(newKey)
+                        Else
+                            seenItemsCache.Add(newKey)
+                            userNotesCache(newKey) = Tuple.Create(If(isUntagged, "-", newTag), newNote)
+                        End If
+                        SaveUserNotes()
 
                         RefreshStartupItems()
                         MessageBox.Show("Changes saved successfully.", "Edit Completed", MessageBoxButtons.OK, MessageBoxIcon.Information)
@@ -1469,6 +1530,9 @@ Public Class Form1
     'NÄR PROGRAMMET STARTAR:
     '-----------------------
     Private Sub Form1_Load(sender As Object, e As EventArgs) Handles MyBase.Load
+        ' Migrera eventuella gamla inställningsfiler från AppData\Local till AppData\Roaming innan inställningarna läses in
+        MigrateSettingsFromLocalToRoaming()
+
         ' Sätt svag hjälptext ("Quick filter...") i snabbsökrutan via Win32 EM_SETCUEBANNER
         SendMessage(txtSearch.Handle, EM_SETCUEBANNER, IntPtr.Zero, "Quick filter...")
 
@@ -2475,18 +2539,50 @@ Public Class Form1
                 Directory.CreateDirectory(targetFolderPath)
             End If
 
-            Dim ext As String = Path.GetExtension(programLocation).ToLowerInvariant()
-            If File.Exists(programLocation) AndAlso (ext = ".lnk" OrElse ext = ".bat" OrElse ext = ".cmd" OrElse ext = ".vbs" OrElse ext = ".ps1") Then
-                Dim targetFileName As String = If(programName.EndsWith(ext, StringComparison.OrdinalIgnoreCase), programName, programName & ext)
+            ' Dela upp eventuell kommandorad från registret (t.ex. "C:\Program Files\App\app.exe" --arg) i ren filsökväg utan citattecken och separata argument
+            Dim targetExecutablePath As String = ""
+            Dim targetArguments As String = ""
+            If Not SplitCommandLine(programLocation, targetExecutablePath, targetArguments) Then
+                ' Fallback om målfilen inte finns på disken ännu: skala av citattecken runt sökvägen och behåll eventuella argument efteråt
+                Dim trimmedCmd As String = programLocation.Trim()
+                If trimmedCmd.StartsWith("""", StringComparison.Ordinal) Then
+                    Dim closingQuote As Integer = trimmedCmd.IndexOf(""""c, 1)
+                    If closingQuote > 1 Then
+                        targetExecutablePath = trimmedCmd.Substring(1, closingQuote - 1).Trim()
+                        targetArguments = If(closingQuote + 1 < trimmedCmd.Length, trimmedCmd.Substring(closingQuote + 1).Trim(), "")
+                    Else
+                        targetExecutablePath = trimmedCmd.Trim(""""c).Trim()
+                    End If
+                Else
+                    targetExecutablePath = trimmedCmd.Trim(""""c).Trim()
+                End If
+            End If
+
+            ' Ersätt tecken som inte är tillåtna i Windows-filnamn (kan förekomma i registernamn men inte i .lnk-filnamn)
+            Dim safeFileName As String = programName
+            For Each invalidChar As Char In Path.GetInvalidFileNameChars()
+                safeFileName = safeFileName.Replace(invalidChar, "_"c)
+            Next
+            safeFileName = safeFileName.Trim()
+            If String.IsNullOrEmpty(safeFileName) Then safeFileName = "StartupItem"
+
+            ' Hämta filändelse säkert utan att kasta undantag om sökvägen innehåller oväntade tecken
+            Dim ext As String = ""
+            If Not String.IsNullOrEmpty(targetExecutablePath) AndAlso targetExecutablePath.IndexOfAny(Path.GetInvalidPathChars()) = -1 Then
+                ext = Path.GetExtension(targetExecutablePath).ToLowerInvariant()
+            End If
+
+            If String.IsNullOrEmpty(targetArguments) AndAlso File.Exists(targetExecutablePath) AndAlso (ext = ".lnk" OrElse ext = ".bat" OrElse ext = ".cmd" OrElse ext = ".vbs" OrElse ext = ".ps1") Then
+                Dim targetFileName As String = If(safeFileName.EndsWith(ext, StringComparison.OrdinalIgnoreCase), safeFileName, safeFileName & ext)
                 Dim targetFile As String = Path.Combine(targetFolderPath, targetFileName)
 
-                If Not String.Equals(programLocation, targetFile, StringComparison.OrdinalIgnoreCase) Then
-                    File.Copy(programLocation, targetFile, True)
+                If Not String.Equals(targetExecutablePath, targetFile, StringComparison.OrdinalIgnoreCase) Then
+                    File.Copy(targetExecutablePath, targetFile, True)
                 End If
                 savedFilePath = targetFile
                 Return True
             Else
-                Dim shortcutFileName As String = If(programName.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase), programName, programName & ".lnk")
+                Dim shortcutFileName As String = If(safeFileName.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase), safeFileName, safeFileName & ".lnk")
                 Dim shortcutFile As String = Path.Combine(targetFolderPath, shortcutFileName)
 
                 ' Skapa genvägen via WScript.Shell och CallByName så att koden fungerar med Option Strict On utan extra COM-referens
@@ -2497,9 +2593,12 @@ Public Class Form1
                     shell = Activator.CreateInstance(shellType)
                     shortcut = CallByName(shell, "CreateShortcut", CallType.Method, shortcutFile)
                     ' Använd CallType.Let (DISPATCH_PROPERTYPUT) för strängegenskaper på COM-objekt; CallType.Set ger DISP_E_MEMBERNOTFOUND
-                    CallByName(shortcut, "TargetPath", CallType.Let, programLocation)
-                    If File.Exists(programLocation) Then
-                        CallByName(shortcut, "WorkingDirectory", CallType.Let, Path.GetDirectoryName(programLocation))
+                    CallByName(shortcut, "TargetPath", CallType.Let, targetExecutablePath)
+                    If Not String.IsNullOrEmpty(targetArguments) Then
+                        CallByName(shortcut, "Arguments", CallType.Let, targetArguments)
+                    End If
+                    If File.Exists(targetExecutablePath) Then
+                        CallByName(shortcut, "WorkingDirectory", CallType.Let, Path.GetDirectoryName(targetExecutablePath))
                     End If
                     CallByName(shortcut, "Save", CallType.Method)
                 Finally
@@ -2558,9 +2657,49 @@ Public Class Form1
     'HJÄLPMETODER FÖR ATT SPARA OCH ÅTERSTÄLLA FÖNSTERSTORLEK OCH POSITION:
     '--------------------------------------------------------------------------
 
-    ' Returnerar sökvägen till inställningsfilen i användarens LocalAppData (bevaras även vid versionsuppdateringar)
+    ' Returnerar mappen för programmets inställningsfiler i användarens AppData\Roaming (bevaras även vid versionsuppdateringar)
+    Private Function GetSettingsDirectory() As String
+        Return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "StartupManager")
+    End Function
+
+    ' Flyttar automatiskt eventuella befintliga inställningsfiler från gamla AppData\Local\StartupManager till AppData\Roaming\StartupManager
+    Private Sub MigrateSettingsFromLocalToRoaming()
+        Try
+            Dim localDir As String = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "StartupManager")
+            If Not Directory.Exists(localDir) Then Return
+
+            Dim roamingDir As String = GetSettingsDirectory()
+            Dim configFiles As String() = {"window.cfg", "columns.cfg", "options.cfg", "notes.cfg", "seen.cfg"}
+
+            For Each fileName As String In configFiles
+                Dim oldFile As String = Path.Combine(localDir, fileName)
+                Dim newFile As String = Path.Combine(roamingDir, fileName)
+
+                ' Flytta endast om filen finns i Local och inte redan finns i Roaming (skriver aldrig över nyare Roaming-filer)
+                If File.Exists(oldFile) AndAlso Not File.Exists(newFile) Then
+                    Try
+                        If Not Directory.Exists(roamingDir) Then
+                            Directory.CreateDirectory(roamingDir)
+                        End If
+                        File.Move(oldFile, newFile)
+                    Catch
+                        ' Ignorera enskilda filfel så att programmet alltid kan starta
+                    End Try
+                End If
+            Next
+
+            ' Ta bort den gamla Local-mappen om den nu är helt tom
+            If Directory.GetFileSystemEntries(localDir).Length = 0 Then
+                Directory.Delete(localDir)
+            End If
+        Catch
+            ' Ignorera migreringsfel så att uppstarten aldrig avbryts
+        End Try
+    End Sub
+
+    ' Returnerar sökvägen till inställningsfilen i användarens AppData\Roaming (bevaras även vid versionsuppdateringar)
     Private Function GetWindowSettingsFilePath() As String
-        Return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "StartupManager", "window.cfg")
+        Return Path.Combine(GetSettingsDirectory(), "window.cfg")
     End Function
 
     ' Sparar fönstrets storlek, position och fönsterläge (Normal/Maximized)
@@ -2896,9 +3035,9 @@ Public Class Form1
         Next
     End Sub
 
-    ' Returnerar sökvägen till filen för kolumninställningar i användarens LocalAppData
+    ' Returnerar sökvägen till filen för kolumninställningar i användarens AppData\Roaming
     Private Function GetColumnSettingsFilePath() As String
-        Return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "StartupManager", "columns.cfg")
+        Return Path.Combine(GetSettingsDirectory(), "columns.cfg")
     End Function
 
     ' Sparar bredd, logisk visningsordning och synlighet för varje kolumn i ListView
@@ -3036,9 +3175,9 @@ Public Class Form1
         lvwStartupItems.Invalidate()
     End Sub
 
-    ' Returnerar sökvägen till filen för sparade kryssrutval i användarens LocalAppData
+    ' Returnerar sökvägen till filen för sparade kryssrutval i användarens AppData\Roaming
     Private Function GetOptionSettingsFilePath() As String
-        Return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "StartupManager", "options.cfg")
+        Return Path.Combine(GetSettingsDirectory(), "options.cfg")
     End Function
 
     ' Sparar användarens val för kryssrutorna Color by location och Show Windows tasks (radioknapparna startar alltid på Show All)
@@ -4361,9 +4500,9 @@ Public Class Form1
         End Using
     End Function
 
-    ' Returnerar sökvägen till filen för Status & Notes i användarens lokala AppData (följer ej med vid kopiering av exe-mappen)
+    ' Returnerar sökvägen till filen för Status & Notes i användarens AppData\Roaming (följer ej med vid kopiering av exe-mappen)
     Private Function GetUserNotesFilePath() As String
-        Return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "StartupManager", "notes.cfg")
+        Return Path.Combine(GetSettingsDirectory(), "notes.cfg")
     End Function
 
     ' Bygger en stabil nyckel (Source|Name) så att Status & Notes alltid matchar rätt post oavsett ID eller sortering
@@ -4510,7 +4649,7 @@ Public Class Form1
 
     ' Returnerar sökvägen till filen för tidigare sedda autostartposter (används för automatisk "New"-detektion)
     Private Function GetSeenItemsFilePath() As String
-        Return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "StartupManager", "seen.cfg")
+        Return Path.Combine(GetSettingsDirectory(), "seen.cfg")
     End Function
 
     ' Läser in tidigare sedda poster från seen.cfg vid start (första gången skapas ingen "New"-flod på befintliga poster)
@@ -4635,7 +4774,7 @@ Public Class Form1
             sb.AppendLine("    to tag it (OK, Required, System, Mine,")
             sb.AppendLine("    Keep Disabled, Bloat, Look Up, For Now, Fishy, -)")
             sb.AppendLine("    or add a note. New items show 'New' automatically")
-            sb.AppendLine("    until tagged or next restart (saved in LocalAppData).")
+            sb.AppendLine("    until tagged or next restart (saved in AppData\Roaming).")
             sb.AppendLine("  * Tag colors  = Green (OK), Blue (Required/System/")
             sb.AppendLine("                  Mine), Purple (Look Up/For Now),")
             sb.AppendLine("                  Orange (Fishy), Gold (New)")

@@ -626,7 +626,7 @@ Partial Class Form1
         Me.KeyPreview = True
         Me.Name = "Form1"
         Me.StartPosition = System.Windows.Forms.FormStartPosition.CenterScreen
-        Me.Text = "Startup Manager 1.6.0"
+        Me.Text = "Startup Manager 1.6.5"
         Me.contextMenuListView.ResumeLayout(False)
         Me.pnlStatusFilter.ResumeLayout(False)
         Me.pnlStatusFilter.PerformLayout()

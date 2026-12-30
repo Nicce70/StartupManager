@@ -45,6 +45,7 @@
         ' Spara tillbaka rensade värden och returnera OK så att Form1 utför själva sparandet och uppdaterar listan
         txtProgramName.Text = programName
         txtProgramLocation.Text = programLocation
+        txtNotes.Text = txtNotes.Text.Trim()
         Me.DialogResult = DialogResult.OK
 
         ' Stäng formuläret efter att ha validerat
@@ -65,6 +66,12 @@
 
         ' Valfritt: välj ett standardvärde (t.ex. första objektet)
         'cmbSaveLocation.SelectedIndex = 0
+
+        ' Förvälj "-" i Tag-listan om ingen tagg redan har satts av Form1
+        If cmbTag.SelectedIndex = -1 Then
+            Dim defaultTagIdx As Integer = cmbTag.Items.IndexOf("-")
+            If defaultTagIdx >= 0 Then cmbTag.SelectedIndex = defaultTagIdx
+        End If
     End Sub
 
 End Class
